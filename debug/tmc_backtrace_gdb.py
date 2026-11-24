@@ -922,11 +922,29 @@ class _NamedArgument:
         return self._value
 
 
+class _LocalVariable:
+    """A frame local handed to GDB as its symbol; GDB reads the value in the frame."""
+
+    def __init__(self, symbol: gdb.Symbol):
+        self._symbol = symbol
+
+    def symbol(self):
+        return self._symbol
+
+    def value(self):
+        return None
+
+
 class PhysicalFrameDecorator(FrameDecorator):
     """
-    A real frame, unchanged except for how some of its arguments reach GDB.
+    A real frame, shown the way GDB shows it without any frame filter.
 
-    Works around a GDB bug (seen in 17.2, still on master in November 2026):
+    A frame filter replaces GDB's own frame printing for every frame, also for
+    front ends: `bt`, -stack-list-frames, -stack-list-arguments and
+    -stack-list-variables all go through the decorator. The stock
+    FrameDecorator differs from GDB's own printing in ways that matter here.
+
+    Arguments. Works around a GDB bug (seen in 17.2, still on master in November 2026):
     while a frame filter is active, the MI commands -stack-list-arguments and
     -stack-list-variables never return if a frame has an argument that MI does
     not print: one without a location, or a constant. enumerate_args() in
@@ -939,7 +957,37 @@ class PhysicalFrameDecorator(FrameDecorator):
     worker thread. GDB makes that check only for arguments given as a symbol,
     so those arguments are given by name and value instead. `bt` prints them
     as before.
+
+    Locals. The stock decorator leaves out compiler-generated ("artificial")
+    variables. That is where the compilers keep a coroutine's state: with GCC
+    the coroutine's own parameters, the promise and the resume index, with
+    Clang `__promise` and `__coro_frame`. `info locals` shows them, and so does
+    VS Code's Variables view without a frame filter; with one they would be
+    gone. frame_locals() lists what GDB itself lists.
+
+    Name. A frame without a symbol is "??" in GDB, "???" in the stock decorator.
+    Front ends recognise GDB's spelling.
     """
+
+    def function(self):
+        name = super().function()
+        return "??" if name == "???" else name
+
+    def frame_locals(self):
+        frame = self.inferior_frame()
+        try:
+            block = frame.block()
+        except RuntimeError:
+            return None
+        result = []
+        while block is not None and not block.is_global and not block.is_static:
+            for sym in block:
+                if sym.is_variable and not sym.is_argument:
+                    result.append(_LocalVariable(sym))
+            if block.function is not None:
+                break
+            block = block.superblock
+        return result
 
     def frame_args(self):
         args = super().frame_args()

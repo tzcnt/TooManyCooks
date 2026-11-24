@@ -538,15 +538,27 @@ class CoroFnInfo:
 if _HAVE_FRAME_PROVIDER:
 
     class CoroFrame(ScriptedFrame):
-        """A synthetic frame for a suspended coroutine (used unless FRAME_MODE == 'dict')."""
+        """
+        A synthetic frame for a suspended coroutine (used unless FRAME_MODE == 'dict').
 
-        def __init__(self, target, frame_id, pc, loc, is_fork):
+        With `stands_in_for` it instead takes the place of a physical frame, showing that
+        frame's function and address (see CoroFrameProvider._stand_in). This is one class, not
+        two, because LLDB only accepts a scripted frame class that defines the interface's
+        methods itself; inheriting them from another scripted frame class is rejected.
+        """
+
+        def __init__(self, target, frame_id, pc, loc, is_fork, stands_in_for=None):
             # Deliberately not calling super().__init__: it assumes a ScriptedThread.
             self.target = target
             self._id = frame_id
             self._pc = pc
             self._loc = loc
             self._is_fork = is_fork
+            self._physical = None  # (symbol context, function name) of the frame stood in for
+            if stands_in_for is not None:
+                f = stands_in_for
+                name = f.GetDisplayFunctionName() or f.GetFunctionName() or "<unknown>"
+                self._physical = (f.GetSymbolContext(lldb.eSymbolContextEverything), name)
             self.register_info = {}
             self.register_ctx = {}
             self.variables = []
@@ -558,6 +570,8 @@ if _HAVE_FRAME_PROVIDER:
             return self._pc
 
         def get_symbol_context(self):
+            if self._physical is not None:
+                return self._physical[0]
             addr = lldb.SBAddress(self._pc, self.target)
             sc = addr.GetSymbolContext(
                 lldb.eSymbolContextModule | lldb.eSymbolContextCompUnit | lldb.eSymbolContextFunction
@@ -579,6 +593,8 @@ if _HAVE_FRAME_PROVIDER:
             return sc
 
         def get_function_name(self):
+            if self._physical is not None:
+                return self._physical[1]
             addr = lldb.SBAddress(self._pc, self.target)
             sym = addr.GetSymbol()
             # GCC: the coroutine's own name, without the actor's frame parameter and suffix.
@@ -596,7 +612,7 @@ if _HAVE_FRAME_PROVIDER:
             return self.get_function_name()
 
         def is_artificial(self):
-            return True
+            return self._physical is None
 
         def get_register_info(self):
             return self.register_info
@@ -630,6 +646,7 @@ if _HAVE_FRAME_PROVIDER:
             self._next_input = 0
             self._root_done = False
             self._input_exhausted = False
+            self._inserted = False  # async frames were added: later frames get a new index
 
         @staticmethod
         def applies_to_thread(thread):
@@ -657,6 +674,10 @@ if _HAVE_FRAME_PROVIDER:
                 self._input_exhausted = True
                 return
             self._next_input += 1
+            if self._inserted and not self.input_frames.GetFrameAtIndex(i + 1).IsValid():
+                self._out.append(self._stand_in(frame, len(self._out)))
+                self._input_exhausted = True
+                return
             self._out.append(i)
             if self._root_done:
                 return
@@ -674,8 +695,35 @@ if _HAVE_FRAME_PROVIDER:
                         self._out.append({"idx": idx, "pc": pc})
                     else:
                         self._out.append(CoroFrame(self.target, idx, pc, loc, is_fork))
+                    self._inserted = True
             except Exception as e:
                 debug_log(f"frame {i}: {type(e).__name__}: {e}")
+
+        def _stand_in(self, frame, idx):
+            """
+            A synthetic frame to show in place of `frame`, the last physical frame of a thread
+            that has async frames. It works around an LLDB bug (22.1; 23.x and main have the
+            same code).
+
+            At each stop LLDB reuses the frame objects of the previous stop for the frames at
+            the bottom of the stack that are still there (the "merge" at the end of
+            StackFrameList::FetchFramesUpTo). A physical frame that a provider passes through
+            at a new index, which is every frame below the async frames, is a BorrowedStackFrame
+            wrapper in the previous list. The merge refreshes the wrapper, not the frame it
+            wraps, and puts the wrapper into the new list. From the second stop on, each frame
+            below the async frames then reads its registers, and so its locals, from whichever
+            physical frame is now at the index it had at the earlier stop: silently wrong
+            values whenever the stack above it got deeper or shallower.
+
+            The merge walks both lists from the bottom and stops at the first pair of frames
+            whose ids differ. A synthetic last frame never matches a physical one, so with the
+            stand-in nothing is merged and every frame is built afresh at each stop. The cost:
+            this one frame (the thread's entry point, e.g. __clone3 or _start) has no registers
+            or variables.
+            """
+            if FRAME_MODE == "dict":
+                return {"idx": idx, "pc": frame.GetPC()}
+            return CoroFrame(self.target, idx, frame.GetPC(), None, False, stands_in_for=frame)
 
         # ---- root discovery -----------------------------------------------------------------
 
