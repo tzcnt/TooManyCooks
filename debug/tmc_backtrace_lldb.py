@@ -20,6 +20,10 @@
 # Environment variables (read when the script is imported):
 #   CORO_BT_FRAME_MODE=dict       see FRAME_MODE below
 #   CORO_BT_DEBUG=1               print diagnostics
+#
+# LLDB 23 and later cannot debug a coroutine compiled by GCC 13: LLDB itself crashes on the
+# coroutine's debug info, with or without this script. The script warns when it is imported
+# into such a session (see _gcc13_crash_warning). Use GDB or LLDB 22, or GCC 14+ or Clang.
 import os
 import re
 
@@ -72,6 +76,12 @@ _CALLEE_SAVED = ("b", "bp", "r12", "r13", "r14", "r15")
 _LOOKUP_VARIABLE_RE = re.compile(r'^\s*Variable: .*?\bname = "(?P<name>[^"]+)".*$', re.M)
 _CLONE_SUFFIX_RE = re.compile(r" \(\.[^()]+\)$")
 _GCC_FRAME_PARAM_RE = re.compile(r"\.Frame\s*\*\)$")
+# A GCC entry of the .comment section: "GCC: (Debian 13.4.0-11) 13.4.0"
+_GCC_IDENT_RE = re.compile(r"^GCC: \(.*\) (\d+)\.")
+# The first LLDB version, as (major, minor), that no longer crashes on GCC 13 coroutines.
+# None: no fixed version is known (LLDB 23.1.5 and the development branch of 2026-11 crash).
+# See _gcc13_crash_warning().
+_GCC13_CRASH_FIXED_IN = None
 
 
 def debug_log(msg):
@@ -562,6 +572,7 @@ if _HAVE_FRAME_PROVIDER:
             self.register_info = {}
             self.register_ctx = {}
             self.variables = []
+            self._this_var = False  # not looked up yet; see _this()
 
         def get_id(self):
             return self._id
@@ -620,20 +631,58 @@ if _HAVE_FRAME_PROVIDER:
         def get_register_context(self):
             return None
 
+        def _this(self):
+            """
+            The `this` variable of the frame's function, or None if the function has none.
+
+            When the function is a C++ method (every lambda's operator() is one), LLDB compiles
+            an expression evaluated with this frame selected as a method of that class, and
+            looks `this` up in the frame: LLDB 22 through get_value_for_variable_expression(),
+            LLDB 23 and later in the list from get_variables(). What it finds matters:
+              nothing         LLDB 22 and 23 segfault (ClangUserExpression::GetCppObjectPointer
+                              dereferences the answer unchecked).
+              a null `void *` enough for LLDB 22. LLDB 23 still segfaults, and LLDB 23 and
+                              later cannot compile any expression in a `const` method ("member
+                              declaration does not match because it is const qualified"),
+                              because they take the method's qualifiers from the type of `this`.
+            The function's own variable has the right type and, with no physical frame to read
+            it from, no value. LLDB then warns that `this` is not accessible and evaluates the
+            expression without an object. The Variables view shows it as unreadable.
+            """
+            if self._this_var is False:
+                self._this_var = None
+                if self._physical is not None:
+                    func = self._physical[0].GetFunction()
+                else:
+                    func = lldb.SBAddress(self._pc, self.target).GetFunction()
+                block = func.GetBlock() if func.IsValid() else None
+                if block is not None and block.IsValid():
+                    for var in block.GetVariables(self.target, True, False, False):
+                        if var.GetName() == "this":
+                            self._this_var = var
+                            break
+            return self._this_var
+
         def get_variables(self, filters=None):
             # Must not be None (the base class default): before llvm/llvm-project#239795, LLDB
             # then dereferences a null variable list when an expression is evaluated with this
             # frame selected. LLDB calls this without arguments, hence the default.
-            return lldb.SBValueList()
+            values = lldb.SBValueList()
+            this = self._this()
+            if this is not None:
+                values.Append(this)
+            return values
 
         def get_value_for_variable_expression(self, expr, options, error):
-            # When the coroutine is a member function, an expression evaluated with this frame
-            # selected makes LLDB look up `this` here, and LLDB 22 dereferences the answer
-            # without a null check (ClangUserExpression::GetCppObjectPointer). So `this` must
-            # get a value. With the error set, LLDB warns and carries on without an object.
             if expr != "this":
                 return None
+            # With the error set, LLDB 22 says why `this` is not accessible.
             error.SetErrorString("locals of an async coroutine frame are not available")
+            this = self._this()
+            if this is not None:
+                return this
+            # LLDB takes the function for a method although it has no `this` variable: LLDB 22
+            # needs some value here (see _this()).
             size = self.target.GetAddressByteSize()
             data = lldb.SBData.CreateDataFromUInt64Array(self.target.GetByteOrder(), size, [0])
             void_ptr = self.target.GetBasicType(lldb.eBasicTypeVoid).GetPointerType()
@@ -865,6 +914,49 @@ if _HAVE_FRAME_PROVIDER:
                 cont, done = self._promise_fields(cont, info)
 
 
+def _compiler_idents(module):
+    """The compilers that left their name in a module's .comment section."""
+    section = module.FindSection(".comment")
+    if not section.IsValid():
+        return []
+    data = section.GetSectionData()
+    error = lldb.SBError()
+    raw = data.ReadRawData(error, 0, data.GetByteSize()) if data.GetByteSize() else b""
+    if error.Fail() or not raw:
+        return []
+    return [s.decode("utf-8", "replace") for s in raw.split(b"\0") if s]
+
+
+def _gcc13_crash_warning(target):
+    """
+    A warning when this LLDB will crash on this program, else None.
+
+    LLDB 23 and later segfault while reading the debug info of a coroutine compiled by GCC 13
+    (DWARFASTParserClang::ParseSubroutine), with or without this script: at a breakpoint in a
+    coroutine, or when one is on the stack. LLDB 22 does not, and GCC 14 and later are not
+    affected (they mark the coroutine's frame pointer parameter as artificial). Nothing in a
+    script can prevent it, so say what is about to happen.
+    """
+    version = re.search(r"version (\d+)\.(\d+)", lldb.SBDebugger.GetVersionString() or "")
+    if not version:
+        return None
+    version = (int(version.group(1)), int(version.group(2)))
+    if version < (23, 0) or (_GCC13_CRASH_FIXED_IN and version >= _GCC13_CRASH_FIXED_IN):
+        return None
+    module = target.FindModule(target.GetExecutable())
+    idents = _compiler_idents(module) if module.IsValid() else []
+    gcc = [int(m.group(1)) for m in map(_GCC_IDENT_RE.match, idents) if m]
+    # The startup files of the system's GCC are part of every program, whatever compiled the
+    # rest: only a program in which GCC 13 is the newest compiler is a GCC 13 program.
+    if not gcc or max(gcc) != 13 or any("clang version" in ident for ident in idents):
+        return None
+    return (
+        f"Warning: this program was compiled by GCC 13, and LLDB {version[0]}.{version[1]} crashes "
+        "when it reads the debug info of a GCC 13 coroutine. That is a bug in LLDB 23 and later, "
+        "with or without this script. Use GDB or LLDB 22, or compile with GCC 14 or later or with Clang."
+    )
+
+
 def __lldb_init_module(debugger, internal_dict):
     if not _HAVE_FRAME_PROVIDER:
         print(f"Coroutine frame provider requires LLDB 22+ (this is: {lldb.SBDebugger.GetVersionString()}). Not registered.")
@@ -875,14 +967,22 @@ def __lldb_init_module(debugger, internal_dict):
             "import this script after the target is created (lldb-dap: preRunCommands, not initCommands)."
         )
         return
+    target = debugger.GetSelectedTarget()
     res = lldb.SBCommandReturnObject()
+    # Name the target: LLDB 23 otherwise runs the command in the context of whatever command
+    # imported this script, and says "invalid target" if that one began before the target existed.
     debugger.GetCommandInterpreter().HandleCommand(
-        f"target frame-provider register -C {__name__}.CoroFrameProvider", res
+        f"target frame-provider register -C {__name__}.CoroFrameProvider",
+        lldb.SBExecutionContext(target),
+        res,
     )
     if res.Succeeded():
         print("Coroutine frame provider registered. Async coroutine frames will appear in backtraces.")
     else:
         print(f"Coroutine frame provider NOT registered: {res.GetError()}")
+    warning = _gcc13_crash_warning(target)
+    if warning:
+        print(warning)
 
 
 if __name__ == "__main__":
