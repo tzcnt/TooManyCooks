@@ -52,12 +52,10 @@ jobs:
         mkdir -p ./build/${{matrix.PRESET}}/tests
         docker cp extract:/src/build/${{matrix.PRESET}}/tests/test_container ./build/${{matrix.PRESET}}/tests/test_container
         docker rm extract
+    # Must match the clang version of the docker image above.
+    # apt.llvm.org does not publish LLVM 19 for Ubuntu 26.04, but the Ubuntu archive has it.
     - name: install llvm tools
-      run: |
-        wget https://apt.llvm.org/llvm.sh
-        chmod +x llvm.sh
-        sudo ./llvm.sh 19
-        sudo apt-get install -y llvm-19
+      run: sudo apt-get update && sudo apt-get install -y llvm-19
     - name: test unlimited
       run: |
         docker run --rm \

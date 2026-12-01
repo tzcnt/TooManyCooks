@@ -34,6 +34,12 @@ jobs:
       # continue-on-error: true # this should never fail if triggered from TMC workflow
       run: cd submodules/TooManyCooks && git fetch && git checkout ${{env.BRANCH_NAME}}
     - uses: ilammy/msvc-dev-cmd@v1
+    # The MSVC STL only supports the Clang version that ships with the same Visual Studio release (error STL1000).
+    # Put that clang-cl ahead of the runner's standalone LLVM install, which may be older.
+    - name: use-visual-studio-clang
+      run: Join-Path $env:VCINSTALLDIR 'Tools\Llvm\x64\bin' | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+    - name: compiler-version
+      run: (Get-Command clang-cl).Source; clang-cl --version
     - name: configure
       run: cmake -G "Ninja" -DTMC_AS_SUBMODULE=ON -DTMC_COPY_COMPILE_COMMANDS=OFF -DTMC_WORK_ITEM=${{matrix.WORK_ITEM}} -DCMD_COMPILE_FLAGS='-Werror' --preset ${{matrix.PRESET}} .
     - name: build
