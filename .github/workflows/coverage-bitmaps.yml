@@ -45,12 +45,15 @@ jobs:
       run: cmake --build ./build/${{matrix.PRESET}} --parallel $(nproc) --target all
     - name: run tests
       run: LLVM_PROFILE_FILE=tests.profraw ./build/${{matrix.PRESET}}/tests/tests
+    # llvm-profdata / llvm-cov must be the same version as the clang that built the tests.
+    - name: detect-llvm-version
+      run: echo "LLVM_VERSION=$(clang -dumpversion | cut -d. -f1)" >> "$GITHUB_ENV"
     - name: merge
       run: |
-        llvm-profdata-18 merge -o coverage.profdata tests.profraw
+        llvm-profdata-${LLVM_VERSION} merge -o coverage.profdata tests.profraw
     - name: export
       run: |
-        llvm-cov-18 export -format=lcov -instr-profile coverage.profdata \
+        llvm-cov-${LLVM_VERSION} export -format=lcov -instr-profile coverage.profdata \
         -object ./build/${{matrix.PRESET}}/tests/tests \
         -sources ./submodules/TooManyCooks/ \
         > coverage_bitmaps_${{matrix.HWLOC}}_${{matrix.THREADS}}_${{github.sha}}.txt
