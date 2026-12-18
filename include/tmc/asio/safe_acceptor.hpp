@@ -141,7 +141,11 @@ public:
     // `peer` is filled before the completion handler runs; it lives in this
     // coroutine frame, so it outlives the async operation.
     endpoint_type peer;
-    auto [ec, sock] = co_await acceptor_.async_accept(peer, tmc::aw_asio);
+    // Not `auto [ec, sock] = co_await ...`: GCC 15 miscompiles tuple-like
+    // structured bindings in coroutines (the destructor can be skipped), so
+    // bind a named result instead.
+    auto result = co_await acceptor_.async_accept(peer, tmc::aw_asio);
+    auto& [ec, sock] = result;
     co_return std::tuple{ec, std::move(sock), std::move(peer)};
   }
 

@@ -18,8 +18,11 @@ jobs:
         PRESET: [clang-linux-debug]
         WORK_ITEM: [CORO]
     steps:
+    # Clang uses the libstdc++ of the newest GCC on the runner, so install the 32-bit libs for that version.
     - name: install-32bit-libs
-      run: sudo apt-get update && sudo apt install gcc-14-multilib g++-14-multilib
+      run: |
+        GCC_VER=$(clang++ -v 2>&1 | sed -n 's|^Selected GCC installation: .*/||p')
+        sudo apt-get update && sudo apt-get install -y gcc-${GCC_VER}-multilib g++-${GCC_VER}-multilib
     - uses: actions/checkout@v4
       with:
         repository: tzcnt/tmc-examples
@@ -35,8 +38,9 @@ jobs:
     - name: submodule-branch-TMC
       # continue-on-error: true # this should never fail if triggered from TMC workflow
       run: cd submodules/TooManyCooks && git fetch && git checkout ${{env.BRANCH_NAME}}
+    # The runner image only has 64-bit builds of tcmalloc / jemalloc, which cannot be linked into a 32-bit binary.
     - name: configure
-      run: cmake -G "Unix Makefiles" -DTMC_AS_SUBMODULE=ON -DTMC_COPY_COMPILE_COMMANDS=OFF -DTMC_USE_HWLOC=OFF -DTMC_WORK_ITEM=${{matrix.WORK_ITEM}} -DCMD_COMPILE_FLAGS='-Werror;-m32' -DCMD_LINK_FLAGS='-m32' --preset ${{matrix.PRESET}} .
+      run: cmake -G "Unix Makefiles" -DTMC_AS_SUBMODULE=ON -DTMC_COPY_COMPILE_COMMANDS=OFF -DTMC_USE_HWLOC=OFF -DCMAKE_DISABLE_FIND_PACKAGE_libtcmalloc=ON -DCMAKE_DISABLE_FIND_PACKAGE_libmimalloc=ON -DCMAKE_DISABLE_FIND_PACKAGE_libjemalloc=ON -DTMC_WORK_ITEM=${{matrix.WORK_ITEM}} -DCMD_COMPILE_FLAGS='-Werror;-m32' -DCMD_LINK_FLAGS='-m32' --preset ${{matrix.PRESET}} .
     - name: build
       run: cmake --build ./build/${{matrix.PRESET}} --parallel $(nproc) --target all
     - name: run tests

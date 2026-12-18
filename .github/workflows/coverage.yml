@@ -50,15 +50,18 @@ jobs:
       run: LLVM_PROFILE_FILE=test_exceptions.profraw ./build/${{matrix.PRESET}}/tests/test_exceptions
     - name: run test_fuzz_chan
       run: LLVM_PROFILE_FILE=test_fuzz_chan.profraw ./build/${{matrix.PRESET}}/tests/test_fuzz_chan
+    # llvm-profdata / llvm-cov must be the same version as the clang that built the tests.
+    - name: detect-llvm-version
+      run: echo "LLVM_VERSION=$(clang -dumpversion | cut -d. -f1)" >> "$GITHUB_ENV"
     - name: merge
       run: |
-        llvm-profdata-18 merge -o coverage.profdata \
+        llvm-profdata-${LLVM_VERSION} merge -o coverage.profdata \
         tests.profraw \
         test_exceptions.profraw \
         test_fuzz_chan.profraw 
     - name: export
       run: |
-        llvm-cov-18 export -format=lcov -instr-profile coverage.profdata \
+        llvm-cov-${LLVM_VERSION} export -format=lcov -instr-profile coverage.profdata \
         -object ./build/${{matrix.PRESET}}/tests/tests \
         -object ./build/${{matrix.PRESET}}/tests/test_exceptions \
         -object ./build/${{matrix.PRESET}}/tests/test_fuzz_chan \

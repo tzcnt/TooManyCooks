@@ -20,6 +20,7 @@
 #pragma once
 
 #include "tmc/detail/compat.hpp"
+#include "tmc/detail/impl.hpp" // IWYU pragma: keep
 
 #if defined(__GNUC__) && !defined(__INTEL_COMPILER)
 // Disable -Wconversion warnings (spuriously triggered when Traits::size_t and
@@ -510,6 +511,16 @@ private:
     }
   }
 
+#ifdef TMC_WINDOWS_DLL
+  // The thread-local instance and the mutex must each exist exactly once in
+  // the program. If these were inline, every DLL / executable that uses TMC
+  // would get its own copy, and a listener that was subscribed from one module
+  // and unsubscribed from another would not be synchronized by the same mutex.
+  // Instead they are defined in (and exported from) the translation unit that
+  // defines TMC_IMPL.
+  static TMC_DECL ThreadExitNotifier& instance();
+  static TMC_DECL tmc::tiny_lock& mutex();
+#else
   // Thread-local
   static inline ThreadExitNotifier& instance() {
     static thread_local ThreadExitNotifier notifier;
@@ -522,10 +533,26 @@ private:
     static tmc::tiny_lock mutex;
     return mutex;
   }
+#endif
 
 private:
   ThreadExitListener* tail;
 };
+
+#if defined(TMC_WINDOWS_DLL) && defined(TMC_IMPL)
+// Thread-local
+ThreadExitNotifier& ThreadExitNotifier::instance() {
+  static thread_local ThreadExitNotifier notifier;
+  return notifier;
+}
+
+tmc::tiny_lock& ThreadExitNotifier::mutex() {
+  // Must be static because the ThreadExitNotifier could be destroyed while
+  // unsubscribe is called
+  static tmc::tiny_lock mutex;
+  return mutex;
+}
+#endif
 #endif
 
 template <typename T> struct static_is_lock_free_num {
